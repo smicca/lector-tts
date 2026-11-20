@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -30,16 +31,29 @@ import java.nio.ByteOrder
 
 private const val TAG = "LectorEngine"
 
-class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> File) {
+/** A loaded native voice model; the seam lets JVM tests substitute a fake. */
+internal interface SpeechModel {
+    val sampleRate: Int
+    fun generate(text: String, speakerId: Int, speed: Float): FloatArray
+    fun release()
+}
+
+class LectorTtsEngine internal constructor(
+    private val modelsDirProvider: () -> File,
+    modelLoader: ((modelsDir: File, model: InstalledModel, numThreads: Int) -> SpeechModel)? = null
+) {
+
+    // Published as one immutable snapshot, and only after the load completes, so a reader
+    // can never pair one model's identity with another model's handle or sample rate.
+    private class LoadedModel(val folderName: String, val modelType: String, val speech: SpeechModel)
+
+    private val loadModel = modelLoader ?: ::loadSherpaModel
 
     // Held for the whole native load/generate/release so the model is never freed mid-generate.
     // A Kokoro chunk can hold it for seconds, so methods the UI thread calls (stop, setSpeed,
     // setSpeaker, isSpeaking, isModelLoaded, sampleRate) must never take it.
     internal val generateLock = Any()
-    @Volatile private var offlineTts: OfflineTts? = null
-    @Volatile private var activeModelFolder: String? = null
-    @Volatile private var activeModelType: String? = null
-    @Volatile private var loadedSampleRate: Int? = null
+    @Volatile private var loaded: LoadedModel? = null
     @Volatile private var currentSpeakerId: Int = 16 // am_michael default
     @Volatile private var currentSpeed: Float = 1.0f
 
@@ -62,51 +76,43 @@ class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> 
 
     internal fun currentSpeed(): Float = currentSpeed
 
-    fun sampleRate(): Int = loadedSampleRate ?: 24000
+    fun sampleRate(): Int = loaded?.speech?.sampleRate ?: 24000
 
-    fun isModelLoaded(): Boolean = offlineTts != null
+    fun isModelLoaded(): Boolean = loaded != null
 
     fun ensureModelLoaded(model: InstalledModel, numThreads: Int = 4): Boolean {
         // Fast path avoids queueing behind an in-flight generate when the model is already loaded.
-        if (isLoaded(model)) return true
+        if (loaded.matches(model)) return true
 
         synchronized(generateLock) {
-            if (isLoaded(model)) return true
+            if (loaded.matches(model)) return true
 
+            val previous = loaded
+            loaded = null
             try {
-                offlineTts?.release()
-                offlineTts = null
-                loadedSampleRate = null
+                previous?.speech?.release()
 
                 val modelsDir = modelsDirProvider()
                 val modelDir = File(modelsDir, model.folderName)
                 if (!modelDir.exists()) {
-                    Log.e(TAG, "Model directory does not exist: ${modelDir.absolutePath}")
+                    logE("Model directory does not exist: ${modelDir.absolutePath}")
                     return false
                 }
 
-                val config = buildOfflineTtsConfig(modelDir, model.modelType, numThreads, modelsDir)
-                val tts = OfflineTts(assetManager = null, config = config)
-                activeModelFolder = model.folderName
-                activeModelType = model.modelType
-                loadedSampleRate = tts.sampleRate()
-                offlineTts = tts
-
-                Log.i(TAG, "Loaded OfflineTts engine: ${model.name} (${model.modelType}, sampleRate=${tts.sampleRate()}, threads=$numThreads)")
+                val speech = loadModel(modelsDir, model, numThreads)
+                loaded = LoadedModel(model.folderName, model.modelType, speech)
+                logI("Loaded OfflineTts engine: ${model.name} (${model.modelType}, sampleRate=${speech.sampleRate}, threads=$numThreads)")
                 return true
             } catch (t: Throwable) {
-                Log.e(TAG, "Failed to load OfflineTts for ${model.name}: ${t.message}", t)
-                offlineTts = null
-                loadedSampleRate = null
-                activeModelFolder = null
-                activeModelType = null
+                logE("Failed to load OfflineTts for ${model.name}: ${t.message}", t)
+                loaded = null
                 return false
             }
         }
     }
 
-    private fun isLoaded(model: InstalledModel): Boolean =
-        offlineTts != null && activeModelFolder == model.folderName && activeModelType == model.modelType
+    private fun LoadedModel?.matches(model: InstalledModel): Boolean =
+        this != null && folderName == model.folderName && modelType == model.modelType
 
     fun synthesizeSentence(
         text: String,
@@ -116,40 +122,36 @@ class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> 
         val sid = speakerId ?: currentSpeakerId
         val spd = speed ?: currentSpeed
         synchronized(generateLock) {
-            val tts = offlineTts ?: throw IllegalStateException("Speech engine is not initialized or model is missing")
+            val current = loaded ?: throw IllegalStateException("Speech engine is not initialized or model is missing")
+            return current.speech.generate(text, sid, spd)
+        }
+    }
 
-            val type = activeModelType ?: "KOKORO"
-            if (type == "POCKET") {
-                val modelsDir = modelsDirProvider()
-                val modelDir = File(modelsDir, activeModelFolder ?: "")
-                val refFile = File(modelDir, "test_wavs/bria.wav")
-                val waveData = if (refFile.exists()) WaveReader.readWave(refFile.absolutePath) else null
-                val genConfig = GenerationConfig(
-                    referenceAudio = waveData?.samples,
-                    referenceSampleRate = waveData?.sampleRate ?: 24000,
-                    numSteps = 5,
-                    speed = spd
-                )
-                val audio = tts.generateWithConfig(text, genConfig)
-                return audio.samples
-            } else {
-                val audio = tts.generate(text, sid = sid, speed = spd)
-                return audio.samples
-            }
+    /**
+     * Synthesizes [chunks] in order, reading the live speed setting for each chunk so a slider
+     * change during playback applies from the next chunk. Stops when the coroutine is cancelled.
+     */
+    internal suspend fun produceChunks(
+        chunks: List<String>,
+        speakerId: Int?,
+        synthesize: (text: String, speakerId: Int?, speed: Float) -> FloatArray =
+            { text, sid, spd -> synthesizeSentence(text, sid, spd) },
+        emit: suspend (index: Int, chunk: String, samples: FloatArray) -> Unit
+    ) {
+        for ((idx, chunk) in chunks.withIndex()) {
+            if (!currentCoroutineContext().isActive) return
+            emit(idx, chunk, synthesize(chunk, speakerId, currentSpeed))
         }
     }
 
     fun playText(
         text: String,
         speakerId: Int? = null,
-        speed: Float? = null,
         onStart: (() -> Unit)? = null,
         onFinished: (() -> Unit)? = null,
         onError: ((Throwable) -> Unit)? = null
     ) {
         stop()
-        // The speed slider can move during playback, so each chunk reads the latest value.
-        if (speed != null) setSpeed(speed)
 
         val job = scope.launch {
             var audioTrack: AudioTrack? = null
@@ -201,16 +203,13 @@ class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> 
                 // Background synthesis producer
                 val synthJob = launch(Dispatchers.IO) {
                     try {
-                        for ((idx, chunk) in sentenceChunks.withIndex()) {
-                            if (!isActive) break
-                            val startMs = SystemClock.elapsedRealtime()
-                            val floatSamples = synthesizeSentence(chunk, speakerId, currentSpeed)
+                        var startMs = SystemClock.elapsedRealtime()
+                        produceChunks(sentenceChunks, speakerId) { idx, chunk, floatSamples ->
                             val synthMs = SystemClock.elapsedRealtime() - startMs
                             val audioSec = floatSamples.size.toDouble() / rate
                             Log.i(TAG, "Chunk $idx synth: ${synthMs}ms for ${"%.2f".format(audioSec)}s audio ('${chunk.take(30)}...')")
-
-                            val pcmBytes = floatToPcm16(floatSamples)
-                            pcmQueue.send(pcmBytes)
+                            pcmQueue.send(floatToPcm16(floatSamples))
+                            startMs = SystemClock.elapsedRealtime()
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Synthesis producer stopped: ${e.message}")
@@ -305,16 +304,54 @@ class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> 
     fun release() {
         stop()
         synchronized(generateLock) {
+            val previous = loaded
+            loaded = null
             try {
-                offlineTts?.release()
+                previous?.speech?.release()
             } catch (e: Exception) {
                 // ignore
             }
-            offlineTts = null
-            loadedSampleRate = null
-            activeModelFolder = null
-            activeModelType = null
         }
+    }
+
+    private fun loadSherpaModel(modelsDir: File, model: InstalledModel, numThreads: Int): SpeechModel {
+        val modelDir = File(modelsDir, model.folderName)
+        val config = buildOfflineTtsConfig(modelDir, model.modelType, numThreads, modelsDir)
+        return SherpaSpeechModel(OfflineTts(assetManager = null, config = config), model.modelType, modelDir)
+    }
+
+    private class SherpaSpeechModel(
+        private val tts: OfflineTts,
+        private val modelType: String,
+        private val modelDir: File
+    ) : SpeechModel {
+        override val sampleRate: Int = tts.sampleRate()
+
+        override fun generate(text: String, speakerId: Int, speed: Float): FloatArray {
+            if (modelType == "POCKET") {
+                val refFile = File(modelDir, "test_wavs/bria.wav")
+                val waveData = if (refFile.exists()) WaveReader.readWave(refFile.absolutePath) else null
+                val genConfig = GenerationConfig(
+                    referenceAudio = waveData?.samples,
+                    referenceSampleRate = waveData?.sampleRate ?: 24000,
+                    numSteps = 5,
+                    speed = speed
+                )
+                return tts.generateWithConfig(text, genConfig).samples
+            }
+            return tts.generate(text, sid = speakerId, speed = speed).samples
+        }
+
+        override fun release() = tts.release()
+    }
+
+    // android.util.Log is an unmocked stub in JVM unit tests, so a log call must never fail a load.
+    private fun logI(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
+    private fun logE(message: String, t: Throwable? = null) {
+        runCatching { Log.e(TAG, message, t) }
     }
 
     private fun floatToPcm16(samples: FloatArray): ByteArray {
@@ -415,7 +452,7 @@ class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> 
         fun getInstance(context: Context): LectorTtsEngine {
             return instance ?: synchronized(this) {
                 val appContext = context.applicationContext
-                instance ?: LectorTtsEngine { ModelStorage.getModelsDir(appContext) }.also { instance = it }
+                instance ?: LectorTtsEngine(modelsDirProvider = { ModelStorage.getModelsDir(appContext) }).also { instance = it }
             }
         }
     }

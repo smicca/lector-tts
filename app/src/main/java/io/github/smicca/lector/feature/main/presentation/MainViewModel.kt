@@ -32,7 +32,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = VoiceRepository(application)
     private val engine = LectorTtsEngine.getInstance(application)
-    private val _uiState = MutableStateFlow(MainUiState())
+    // The engine is a process-wide singleton, so its speed outlives a recreated ViewModel.
+    private val _uiState = MutableStateFlow(MainUiState(speed = engine.currentSpeed()))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     init {
@@ -104,7 +105,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             engine.playText(
                 text = state.text,
                 speakerId = speakerId,
-                speed = state.speed,
                 onStart = {
                     _uiState.update { it.copy(isPreparing = false, isSpeaking = true, statusMessage = null) }
                 },
