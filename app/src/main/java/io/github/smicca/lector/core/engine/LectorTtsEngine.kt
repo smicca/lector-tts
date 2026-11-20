@@ -30,16 +30,22 @@ import java.nio.ByteOrder
 
 private const val TAG = "LectorEngine"
 
-class LectorTtsEngine private constructor(private val context: Context) {
+class LectorTtsEngine internal constructor(private val modelsDirProvider: () -> File) {
 
-    private val engineLock = Any()
-    private var offlineTts: OfflineTts? = null
-    private var activeModelFolder: String? = null
-    private var activeModelType: String? = null
-    private var currentSpeakerId: Int = 16 // am_michael default
-    private var currentSpeed: Float = 1.0f
+    // Held for the whole native load/generate/release so the model is never freed mid-generate.
+    // A Kokoro chunk can hold it for seconds, so methods the UI thread calls (stop, setSpeed,
+    // setSpeaker, isSpeaking, isModelLoaded, sampleRate) must never take it.
+    internal val generateLock = Any()
+    @Volatile private var offlineTts: OfflineTts? = null
+    @Volatile private var activeModelFolder: String? = null
+    @Volatile private var activeModelType: String? = null
+    @Volatile private var loadedSampleRate: Int? = null
+    @Volatile private var currentSpeakerId: Int = 16 // am_michael default
+    @Volatile private var currentSpeed: Float = 1.0f
 
-    private var activePlaybackJob: Job? = null
+    // Guards only the playback handles; never held across synthesis or audio writes.
+    private val playbackLock = Any()
+    @Volatile private var activePlaybackJob: Job? = null
     private var activeAudioTrack: AudioTrack? = null
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -47,40 +53,32 @@ class LectorTtsEngine private constructor(private val context: Context) {
         get() = activePlaybackJob?.isActive == true
 
     fun setSpeaker(speakerId: Int) {
-        synchronized(engineLock) {
-            currentSpeakerId = speakerId
-        }
+        currentSpeakerId = speakerId
     }
 
     fun setSpeed(speed: Float) {
-        synchronized(engineLock) {
-            currentSpeed = speed.coerceIn(0.5f, 2.0f)
-        }
+        currentSpeed = speed.coerceIn(0.5f, 2.0f)
     }
 
-    fun sampleRate(): Int {
-        synchronized(engineLock) {
-            return offlineTts?.sampleRate() ?: 24000
-        }
-    }
+    internal fun currentSpeed(): Float = currentSpeed
 
-    fun isModelLoaded(): Boolean {
-        synchronized(engineLock) {
-            return offlineTts != null
-        }
-    }
+    fun sampleRate(): Int = loadedSampleRate ?: 24000
+
+    fun isModelLoaded(): Boolean = offlineTts != null
 
     fun ensureModelLoaded(model: InstalledModel, numThreads: Int = 4): Boolean {
-        synchronized(engineLock) {
-            if (offlineTts != null && activeModelFolder == model.folderName && activeModelType == model.modelType) {
-                return true
-            }
+        // Fast path avoids queueing behind an in-flight generate when the model is already loaded.
+        if (isLoaded(model)) return true
+
+        synchronized(generateLock) {
+            if (isLoaded(model)) return true
 
             try {
                 offlineTts?.release()
                 offlineTts = null
+                loadedSampleRate = null
 
-                val modelsDir = ModelStorage.getModelsDir(context)
+                val modelsDir = modelsDirProvider()
                 val modelDir = File(modelsDir, model.folderName)
                 if (!modelDir.exists()) {
                     Log.e(TAG, "Model directory does not exist: ${modelDir.absolutePath}")
@@ -89,15 +87,17 @@ class LectorTtsEngine private constructor(private val context: Context) {
 
                 val config = buildOfflineTtsConfig(modelDir, model.modelType, numThreads, modelsDir)
                 val tts = OfflineTts(assetManager = null, config = config)
-                offlineTts = tts
                 activeModelFolder = model.folderName
                 activeModelType = model.modelType
+                loadedSampleRate = tts.sampleRate()
+                offlineTts = tts
 
                 Log.i(TAG, "Loaded OfflineTts engine: ${model.name} (${model.modelType}, sampleRate=${tts.sampleRate()}, threads=$numThreads)")
                 return true
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to load OfflineTts for ${model.name}: ${t.message}", t)
                 offlineTts = null
+                loadedSampleRate = null
                 activeModelFolder = null
                 activeModelType = null
                 return false
@@ -105,19 +105,22 @@ class LectorTtsEngine private constructor(private val context: Context) {
         }
     }
 
+    private fun isLoaded(model: InstalledModel): Boolean =
+        offlineTts != null && activeModelFolder == model.folderName && activeModelType == model.modelType
+
     fun synthesizeSentence(
         text: String,
         speakerId: Int? = null,
         speed: Float? = null
     ): FloatArray {
-        synchronized(engineLock) {
+        val sid = speakerId ?: currentSpeakerId
+        val spd = speed ?: currentSpeed
+        synchronized(generateLock) {
             val tts = offlineTts ?: throw IllegalStateException("Speech engine is not initialized or model is missing")
-            val sid = speakerId ?: currentSpeakerId
-            val spd = speed ?: currentSpeed
 
             val type = activeModelType ?: "KOKORO"
             if (type == "POCKET") {
-                val modelsDir = ModelStorage.getModelsDir(context)
+                val modelsDir = modelsDirProvider()
                 val modelDir = File(modelsDir, activeModelFolder ?: "")
                 val refFile = File(modelDir, "test_wavs/bria.wav")
                 val waveData = if (refFile.exists()) WaveReader.readWave(refFile.absolutePath) else null
@@ -145,8 +148,10 @@ class LectorTtsEngine private constructor(private val context: Context) {
         onError: ((Throwable) -> Unit)? = null
     ) {
         stop()
+        // The speed slider can move during playback, so each chunk reads the latest value.
+        if (speed != null) setSpeed(speed)
 
-        activePlaybackJob = scope.launch {
+        val job = scope.launch {
             var audioTrack: AudioTrack? = null
             try {
                 val normalized = SpeechNormalizer.normalize(text)
@@ -186,7 +191,7 @@ class LectorTtsEngine private constructor(private val context: Context) {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
-                synchronized(engineLock) {
+                synchronized(playbackLock) {
                     activeAudioTrack = audioTrack
                 }
 
@@ -199,7 +204,7 @@ class LectorTtsEngine private constructor(private val context: Context) {
                         for ((idx, chunk) in sentenceChunks.withIndex()) {
                             if (!isActive) break
                             val startMs = SystemClock.elapsedRealtime()
-                            val floatSamples = synthesizeSentence(chunk, speakerId, speed)
+                            val floatSamples = synthesizeSentence(chunk, speakerId, currentSpeed)
                             val synthMs = SystemClock.elapsedRealtime() - startMs
                             val audioSec = floatSamples.size.toDouble() / rate
                             Log.i(TAG, "Chunk $idx synth: ${synthMs}ms for ${"%.2f".format(audioSec)}s audio ('${chunk.take(30)}...')")
@@ -262,7 +267,7 @@ class LectorTtsEngine private constructor(private val context: Context) {
                     onError?.invoke(t)
                 }
             } finally {
-                synchronized(engineLock) {
+                synchronized(playbackLock) {
                     try {
                         audioTrack?.stop()
                         audioTrack?.release()
@@ -275,17 +280,21 @@ class LectorTtsEngine private constructor(private val context: Context) {
                 }
             }
         }
+        synchronized(playbackLock) {
+            activePlaybackJob = job
+        }
     }
 
+    // Silences output at once; an in-flight native generate finishes in the background and its
+    // result is discarded, and the playback job's finally releases the AudioTrack.
     fun stop() {
-        activePlaybackJob?.cancel()
-        activePlaybackJob = null
-        synchronized(engineLock) {
+        synchronized(playbackLock) {
+            activePlaybackJob?.cancel()
+            activePlaybackJob = null
             try {
                 activeAudioTrack?.pause()
                 activeAudioTrack?.flush()
                 activeAudioTrack?.stop()
-                activeAudioTrack?.release()
             } catch (e: Exception) {
                 // ignore
             }
@@ -295,13 +304,14 @@ class LectorTtsEngine private constructor(private val context: Context) {
 
     fun release() {
         stop()
-        synchronized(engineLock) {
+        synchronized(generateLock) {
             try {
                 offlineTts?.release()
             } catch (e: Exception) {
                 // ignore
             }
             offlineTts = null
+            loadedSampleRate = null
             activeModelFolder = null
             activeModelType = null
         }
@@ -404,7 +414,8 @@ class LectorTtsEngine private constructor(private val context: Context) {
 
         fun getInstance(context: Context): LectorTtsEngine {
             return instance ?: synchronized(this) {
-                instance ?: LectorTtsEngine(context.applicationContext).also { instance = it }
+                val appContext = context.applicationContext
+                instance ?: LectorTtsEngine { ModelStorage.getModelsDir(appContext) }.also { instance = it }
             }
         }
     }
