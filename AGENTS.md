@@ -32,4 +32,4 @@ Lector is an open-source, offline-first on-device Text-to-Speech (TTS) engine an
   `/Users/myhome/Code/automation/android-release-process/scripts/run-android-gradle.sh -ProjectPath /Users/myhome/Code/mobile/lector-tts -Tasks <tasks>`
 - **Modest Memory**: Keep Gradle memory usage modest (`org.gradle.jvmargs=-Xmx2g`).
 - **No Public Web Access**: Do not make outgoing network requests except documented GitHub release downloads via `gh`.
-- **Hardware Targeting**: Primary physical test device is Galaxy S22 (`100.84.96.13:5555`). Do not change system defaults or touch unauthorized devices.
+- **Hardware Targeting**: Test on the USB test phone through `/test-devices`; the wireless Galaxy S22 is the user's primary phone, for installs of tested builds only. Do not change system defaults or touch unauthorized devices.
